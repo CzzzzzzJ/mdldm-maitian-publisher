@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
 import { validate } from '../lib/bundle.js';
 globalThis.chrome = { debugger: { onDetach: { addListener() {} } } };
 const { ADAPTERS } = await import('../lib/publish.js');
@@ -30,6 +31,46 @@ test('A站立即发布用后台相对时间作关联证据，不编造精确发�
 test('缺少可信时间下限时不自动回填旧稿', () => {
   const row = { title:'同名', status:'已发布', time:'2025-01-01T00:00:00Z', urls:['https://www.acfun.cn/v/ac123'] };
   for (const cutoff of [undefined, '无效时间']) assert.equal(ADAPTERS.acfun.links.match([row], {title:'同名'}, cutoff).status, '待核对');
+});
+
+test('扩展仅授权 A 站投稿后台与作品公开页的精确域名', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url)));
+  assert.deepEqual(manifest.host_permissions.filter(pattern => pattern.includes('acfun.cn')).sort(),
+    ['https://member.acfun.cn/*', 'https://www.acfun.cn/*']);
+});
+
+test('审核通过不等于已公开：验证同一作品后才回填', async () => {
+  const {confirm} = ADAPTERS.acfun.links;
+  const url = 'https://www.acfun.cn/v/ac123';
+  const p = {title:'本期作品'};
+  const row = {title:p.title,status:'审核通过',time:'2026-11-27 14:01',urls:[url]};
+  const cutoff = '2026-11-27T14:00:00+08:00';
+  const checked = [];
+  const result = await confirm([row],p,cutoff,async (...args) => { checked.push(args); return true; });
+  assert.deepEqual(checked, [[url, p.title]]);
+  assert.equal(result.status,'已发布');
+  assert.equal(result.url,url);
+  for (const check of [async()=>false, async()=>{throw new Error('页面打不开')}]) {
+    const out = await confirm([row],p,cutoff,check);
+    assert.equal(out.status,'待核对');
+    assert.equal(out.url,'');
+  }
+  const old = await confirm([{...row,time:'2026-11-27 13:59'}],p,cutoff,async()=>{
+    assert.fail('不应检查同名旧稿');
+  });
+  assert.equal(old.url,'');
+});
+
+test('审核通过但未到计划发布时间的稿件仍为定时发布', async () => {
+  const {confirm} = ADAPTERS.acfun.links;
+  const p = {title:'本期作品'};
+  const row = {title:p.title,status:'审核通过',planned:new Date(Date.now()+864e5).toISOString(),
+    urls:['https://www.acfun.cn/v/ac123']};
+  let calls = 0;
+  const out = await confirm([row],p,'2026-11-27T14:00:00+08:00',async()=>{calls++;return true});
+  assert.equal(out.status,'定时发布');
+  assert.equal(out.url,'');
+  assert.equal(calls,0);
 });
 
 test('A 站稿件类型未选时默认原创，已有的转载不覆盖', () => {
